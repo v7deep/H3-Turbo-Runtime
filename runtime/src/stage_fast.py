@@ -8,7 +8,6 @@ from pathlib import Path
 import resource
 import sys
 from time import perf_counter
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from geometry import from_seconds
@@ -23,8 +22,8 @@ def load_case(condition_file, geometry):
     return load_condition(condition_file, geometry)
 
 
-def sample(args, files):
-    from comfy import model_management
+def sample(args, files, *, model=None):
+    import torch
     from comfy.ldm.minimax.model import time_shift_sigma
     from comfy_extras.nodes_custom_sampler import BasicGuider, BasicScheduler, KSamplerSelect, RandomNoise, SamplerCustomAdvanced
     from comfy_extras.nodes_minimax_h3 import MiniMaxH3SigmaShift
@@ -35,18 +34,9 @@ def sample(args, files):
     from lora_adapter import apply_streamed_adapter
 
     conditions, latent = load_case(args.condition, args.geometry)
-    cast = model_management.unet_manual_cast
-
-    def select_dtype(weight_dtype, device, supported_dtypes=(torch.float16, torch.bfloat16, torch.float32)):
-        if weight_dtype is None and tuple(supported_dtypes) == (torch.bfloat16, torch.float32):
-            return torch.float32
-        return cast(weight_dtype, device, supported_dtypes)
-
-    with patch.object(model_management, "unet_manual_cast", select_dtype):
-        model, = nodes.UNETLoader().load_unet(files["dit"], "default")
-    if model.model.get_dtype_inference() != torch.float32 or len(model.model.diffusion_model.blocks) != 50:
-        raise RuntimeError("H3 checkpoint has an unexpected inference dtype or layer count")
-    model.model.eval().requires_grad_(False)
+    if model is None:
+        from backbone import load_backbone
+        model = load_backbone(files["dit"])
     from recipe import load_recipe
     recipe = load_recipe(args.variant, args.recipe_file)
     video_shift, audio_shift = recipe["video_shift"], recipe["audio_shift"]
@@ -66,7 +56,8 @@ def sample(args, files):
         stack.enter_context(ffn_ada.install(dispatch))
         stack.enter_context(qk_rope_writeback.install(True, qk_events))
         names = stack.enter_context(apply_streamed_adapter(
-            model, adapter, 1024, adapter_stats, require_all_ffn=True))
+            model, adapter, 1024, adapter_stats, require_all_ffn=True,
+            cache_mib=getattr(args, "lora_cache_mib", 0)))
         if os.getenv("H3_AUDIT_FAST_AUDIO") == "1":
             from audio_recovery import watch_audio_rows
             stack.enter_context(watch_audio_rows(model, True, audio_diagnostics))
@@ -92,6 +83,7 @@ def sample(args, files):
             raise ValueError(f"{name} 潜变量形状、精度或有限性检查失败")
     save_file(parts, str(args.out / "latents.safetensors"))
     return {"steps": args.steps, "schedule": schedule, "ffn": dispatch, "qk_calls": len(qk_events),
+            "weight_cache": adapter_stats.get("weight_cache"),
             "audio_diagnostics": audio_diagnostics,
             "latent_sha256": {key: hashlib.sha256(memoryview(value.numpy())).hexdigest() for key,value in parts.items()}}
 
@@ -132,7 +124,6 @@ def main():
     import comfy.options
     comfy.options.enable_args_parsing()
     import folder_paths
-    global torch, nodes
     import torch
     import nodes
 

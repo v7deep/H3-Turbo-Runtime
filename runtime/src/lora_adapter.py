@@ -28,12 +28,24 @@ class Adapter:
         self.stats = stats
         self.role = ".".join(prefix.split(".")[-2:])
         self.compact = compact if self.role == "attn.qkv_proj" else None
+        self.cached = None
 
     def weights(self, device):
         self.stats["calls"][self.prefix] += 1
+        cache = self.stats.get("weight_cache")
+        if self.cached is not None and self.cached[0].device == device:
+            cache["hits"] += 1
+            return self.cached
         down = self.tensors.get_tensor(self.down_key).to(device=device,dtype=torch.float16)
         source = self.compact if self.compact is not None else self.tensors
         up = source.get_tensor(self.up_key).to(device=device,dtype=torch.float16)
+        # Only block projections repeat at every step. Each Adapter lives for one
+        # sampling context, so a new request never sees the previous weights.
+        if cache and self.cached is None and self.prefix.startswith("diffusion_model.blocks."):
+            size = down.nbytes + up.nbytes
+            if cache["bytes"] + size <= cache["budget_bytes"]:
+                self.cached = down, up
+                cache["bytes"] += size
         return down, up
 
     def add(self, output, x, weights):
@@ -94,9 +106,11 @@ def chunked_mlp(module, hidden, rows, first, second):
 
 
 @contextmanager
-def apply_streamed_adapter(patcher, path, rows, stats, compact_path=None, *, require_all_ffn=False):
+def apply_streamed_adapter(patcher, path, rows, stats, compact_path=None, *, require_all_ffn=False, cache_mib=0):
     """Install a model-scoped LoRA overlay; restore upstream hooks on exit."""
     transformer = patcher.model.diffusion_model
+    if cache_mib:
+        stats["weight_cache"] = {"budget_bytes": cache_mib * 2**20, "bytes": 0, "hits": 0}
     with ExitStack() as session:
         tensors = session.enter_context(safe_open(str(path), framework="pt", device="cpu"))
         compact = (session.enter_context(safe_open(str(compact_path), framework="pt", device="cpu"))

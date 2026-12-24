@@ -2,6 +2,7 @@
 
 import argparse
 import gc
+from functools import cache, partial
 import importlib.util
 import json
 import os
@@ -15,9 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "runtime"))
 from geometry import as_metadata, from_seconds
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "runtime" / "src"))
 from conditioning import encode_condition
-from media import image as read_image, video as read_video, audio as read_audio
+import media
+from media import image as read_image
 
 
+@cache
 def load_projection(plugin_root):
     spec = importlib.util.spec_from_file_location(
         "h3_workbench_clipproj", plugin_root / "__init__.py",
@@ -40,7 +43,24 @@ def main():
                         default=os.getenv("H3_CLIPPROJ_VERSION", "v3.1"),
                         help="ClipProj condition encoder (H3_CLIPPROJ_VERSION for ComfyUI)")
     args = parser.parse_args()
+    comfy = args.comfy
+
+    sys.path.insert(1, str(comfy))
+    sys.argv = [sys.argv[0], "--fp16-vae", "--reserve-vram", str(args.reserve_vram), "--disable-xformers",
+                "--disable-pinned-memory", "--use-ck-attention", "--disable-dynamic-vram"]
+    import comfy.options
+    comfy.options.enable_args_parsing()
+
+    print(json.dumps(encode(args)), flush=True)
+
+
+def encode(args, *, uploaded=False):
+    """Encode a single request in an already configured Python runtime."""
+    read_video = partial(media.video, uploaded=uploaded)
+    read_audio = partial(media.audio, uploaded=uploaded)
     task = args.request.parent
+    condition_models = args.workbench / "condition-models"
+    archive_models = args.models
     request = json.loads(args.request.read_text(encoding="utf-8"))
     geometry = from_seconds(request.get("duration_s", 5.0),
                             width=int(request.get("width", 832)), height=int(request.get("height", 480)),
@@ -49,16 +69,6 @@ def main():
     refs = request.get("references", {})
     if not isinstance(guides, list) or not isinstance(refs, dict):
         raise ValueError("guides must be a list and references must be an object")
-    comfy = args.comfy
-    condition_models = args.workbench / "condition-models"
-    archive_models = args.models
-
-    sys.path.insert(1, str(comfy))
-    sys.argv = [sys.argv[0], "--fp16-vae", "--reserve-vram", str(args.reserve_vram), "--disable-xformers",
-                "--disable-pinned-memory", "--use-ck-attention", "--disable-dynamic-vram"]
-    import comfy.options
-    comfy.options.enable_args_parsing()
-
     from safetensors.torch import save_file
     import torch
     import folder_paths
@@ -193,7 +203,7 @@ def main():
         "rss_peak_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
     }
     (task / "condition.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(result), flush=True)
+    return result
 
 
 if __name__ == "__main__":

@@ -1,3 +1,7 @@
+from functools import cache
+
+
+@cache
 def install_prefix24():
     """Patch the pinned ComfyUI loader for 24-layer text features; reject unknown layouts."""
     import inspect
